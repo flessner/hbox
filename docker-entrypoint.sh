@@ -27,6 +27,8 @@ for name in $(compgen -e); do
       [[ ${!name} == [01] ]] || { echo "hbox: $name is '${!name}', not 0 or 1" >&2; exit 1; } ;;
     HBOX_IDLE)
       [[ ${!name} =~ ^[0-9]+$ ]] || { echo "hbox: $name is '${!name}', not a number of seconds" >&2; exit 1; } ;;
+    HBOX_SSH_PORT)
+      [[ ${!name} =~ ^[0-9]+$ ]] || { echo "hbox: $name is '${!name}', not a port" >&2; exit 1; } ;;
     HBOX_SSH_KEY|HBOX_SKILL|HBOX_RUN) ;;
     *) echo "hbox: $name is not a variable hbox knows" >&2; exit 1 ;;
   esac
@@ -85,6 +87,7 @@ as_hbox setsid herdr server </dev/null >/dev/null 2>&1 &
 stop() { as_hbox timeout 10 herdr server stop >/dev/null 2>&1; exit 0; }
 trap stop TERM INT
 
+ssh_port=$(( 10#${HBOX_SSH_PORT:-22} ))
 if [ -n "${HBOX_SSH_KEY:-}" ]; then
   host_key=$home/.ssh/ssh_host_ed25519_key
   as_hbox mkdir -p "$home/.ssh"
@@ -98,7 +101,7 @@ if [ -n "${HBOX_SSH_KEY:-}" ]; then
     keys=(-o AuthorizedKeysFile=/etc/ssh/authorized_keys)
   fi
   mkdir -p /run/sshd
-  /usr/sbin/sshd -p 2222 -h "$host_key" -o AllowUsers=hbox -o PermitRootLogin=no \
+  /usr/sbin/sshd -p "$ssh_port" -h "$host_key" -o AllowUsers=hbox -o PermitRootLogin=no \
     -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ClientAliveInterval=60 "${keys[@]}"
 fi
 
@@ -117,7 +120,7 @@ idle_since=$(date +%s)
 while :; do
   sleep 10 & wait $!
   working=$(as_hbox timeout 10 herdr agent list 2>/dev/null | jq '[.result.agents[] | select(.agent_status == "working")] | length' 2>/dev/null)
-  connections=$(ss -Htn state established '( sport = :2222 or sport = :22 or sport = :8080 )' | wc -l)
+  connections=$(ss -Htn state established "( sport = :$ssh_port or sport = :22 or sport = :8080 )" | wc -l)
   if [ "$connections" -gt 0 ] || [ "${working:-1}" -gt 0 ]; then
     idle_since=$(date +%s)
   elif [ $(( $(date +%s) - idle_since )) -ge "$idle" ]; then

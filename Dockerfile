@@ -19,5 +19,5 @@ ENV CLAUDE_CODE_DISABLE_ARTIFACT=1 \
     CLAUDE_CODE_SANDBOXED=1
 
 COPY docker-entrypoint.sh /usr/local/bin/
-EXPOSE 2222
+EXPOSE 22
 ENTRYPOINT ["docker-entrypoint.sh"]
