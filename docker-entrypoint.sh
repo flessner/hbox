@@ -9,21 +9,23 @@ for name in $(compgen -e); do
       [[ ${!name} =~ ^[0-9]+$ ]] || { echo "hbox: $name is '${!name}', not a number of seconds" >&2; exit 1; } ;;
     HBOX_SSH_PORT)
       [[ ${!name} =~ ^[0-9]+$ ]] || { echo "hbox: $name is '${!name}', not a port" >&2; exit 1; } ;;
+    HBOX_DISABLE_MEMORY)
+      [[ ${!name} =~ ^[01]?$ ]] || { echo "hbox: $name is '${!name}', not 0 or 1" >&2; exit 1; } ;;
     HBOX_SSH_KEY|HBOX_SKILL|HBOX_RUN) ;;
     *) echo "hbox: $name is not a variable hbox knows" >&2; exit 1 ;;
   esac
 done
 
-case ${CODEX_DISABLE_MEMORIES:-} in
-  '') ;;
-  0) codex_memories=true ;;
-  1) codex_memories=false ;;
-  *) echo "hbox: CODEX_DISABLE_MEMORIES is '$CODEX_DISABLE_MEMORIES', not 0 or 1" >&2; exit 1 ;;
-esac
-if [ -n "${codex_memories:-}" ]; then
-  mkdir -p /etc/codex
-  printf '[features]\nmemories = %s\n' "$codex_memories" > /etc/codex/config.toml
-fi
+[[ ${CODEX_DISABLE_ASYNC_QUESTIONS:-} =~ ^[01]?$ ]] || { echo "hbox: CODEX_DISABLE_ASYNC_QUESTIONS is '$CODEX_DISABLE_ASYNC_QUESTIONS', not 0 or 1" >&2; exit 1; }
+enabled=(true false)
+
+[ -n "${HBOX_DISABLE_MEMORY:-}" ] && export CLAUDE_CODE_DISABLE_AUTO_MEMORY="${CLAUDE_CODE_DISABLE_AUTO_MEMORY:-$HBOX_DISABLE_MEMORY}"
+
+codex_config=$(
+  [ -n "${HBOX_DISABLE_MEMORY:-}" ] && printf '[features]\nmemories = %s\n' "${enabled[$HBOX_DISABLE_MEMORY]}"
+  [ -n "${CODEX_DISABLE_ASYNC_QUESTIONS:-}" ] && printf '[tools.experimental_request_user_input]\nenabled = %s\n' "${enabled[$CODEX_DISABLE_ASYNC_QUESTIONS]}"
+)
+[ -n "$codex_config" ] && mkdir -p /etc/codex && echo "$codex_config" > /etc/codex/config.toml
 
 hbox_path=$home/.local/bin:$PATH
 {
@@ -48,8 +50,17 @@ as_hbox npm install -g @openai/codex@latest
 as_hbox mkdir -p "$home/.codex"
 as_hbox herdr integration install codex >/dev/null 2>&1
 [ -f /etc/hbox/AGENTS.md ] && as_hbox ln -sfT /etc/hbox/AGENTS.md "$home/.codex/AGENTS.md"
+as_hbox bash -c '[ -e ~/.local/bin/agy ] || curl -fsSL https://antigravity.google/cli/install.sh | bash'
+as_hbox mkdir -p "$home/.gemini/config"
+as_hbox herdr integration install antigravity-cli >/dev/null 2>&1
+[ -f /etc/hbox/AGENTS.md ] && as_hbox ln -sfT /etc/hbox/AGENTS.md "$home/.gemini/config/AGENTS.md"
+[ -n "${HBOX_DISABLE_MEMORY:-}" ] && as_hbox bash -c '
+  config=~/.gemini/config/config.json
+  [ -s $config ] || echo "{}" > $config
+  merged=$(jq ".userSettings.nativeMemoryEnabled = $1" $config) && echo "$merged" > $config
+' _ "${enabled[$HBOX_DISABLE_MEMORY]}"
 
-as_hbox rm -rf "$home/.agents/skills" "$home/.agents/.skill-lock.json" "$home/.claude/skills"
+as_hbox rm -rf "$home/.agents/skills" "$home/.agents/.skill-lock.json" "$home/.claude/skills" "$home/.gemini/config/skills"
 read -ra sources <<< "${HBOX_SKILL:-}"
 [ -d /etc/hbox/skills ] && sources+=(/etc/hbox/skills)
 for entry in "${sources[@]}"; do
@@ -59,7 +70,7 @@ for entry in "${sources[@]}"; do
     source=${entry%@*}
     IFS=, read -ra names <<< "${entry##*@}"
   fi
-  as_hbox npx -y skills add "${source/#\~/$home}" -g -y -s "${names[@]}" -a claude-code codex
+  as_hbox npx -y skills add "${source/#\~/$home}" -g -y -s "${names[@]}" -a claude-code codex antigravity-cli
 done
 
 as_hbox setsid herdr server </dev/null >/dev/null 2>&1 &

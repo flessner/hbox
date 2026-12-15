@@ -17,8 +17,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 ENV CLAUDE_CODE_DISABLE_ARTIFACT=1 \
     CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000 \
     CLAUDE_CODE_SANDBOXED=1 \
-    CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
-    CODEX_DISABLE_MEMORIES=1
+    CODEX_DISABLE_ASYNC_QUESTIONS=1
 
 COPY docker-entrypoint.sh /usr/local/bin/
 EXPOSE 22
