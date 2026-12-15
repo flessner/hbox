@@ -2,29 +2,9 @@
 set -u
 
 home=/home/hbox
-tools=(claude codex agy)
-declare -A install=(
-  [claude]='curl -fsSL https://claude.ai/install.sh | bash'
-  [codex]='npm install -g @openai/codex'
-  [agy]='curl -fsSL https://antigravity.google/cli/install.sh | bash'
-)
-declare -A update=(
-  [codex]='npm install -g @openai/codex@latest'
-)
-declare -A remove=(
-  [claude]='rm -rf ~/.local/bin/claude ~/.local/share/claude'
-  [codex]='npm uninstall -g @openai/codex'
-  [agy]='rm -f ~/.local/bin/agy'
-)
-declare -A harness=([claude]=claude [codex]=codex [agy]=antigravity-cli)
-declare -A skill_agent=([claude]=claude-code [codex]=codex [agy]=antigravity-cli)
-declare -A instructions=([claude]=.claude/CLAUDE.md [codex]=.codex/AGENTS.md [agy]=.gemini/config/AGENTS.md)
-
 for name in $(compgen -e); do
   [[ $name == HBOX_* ]] || continue
   case $name in
-    HBOX_CLAUDE|HBOX_CODEX|HBOX_AGY)
-      [[ ${!name} == [01] ]] || { echo "hbox: $name is '${!name}', not 0 or 1" >&2; exit 1; } ;;
     HBOX_IDLE)
       [[ ${!name} =~ ^[0-9]+$ ]] || { echo "hbox: $name is '${!name}', not a number of seconds" >&2; exit 1; } ;;
     HBOX_SSH_PORT)
@@ -34,11 +14,16 @@ for name in $(compgen -e); do
   esac
 done
 
-enabled=()
-for tool in "${tools[@]}"; do
-  flag=HBOX_${tool^^}
-  [ "${!flag:-0}" = 1 ] && enabled+=("$tool")
-done
+case ${CODEX_DISABLE_MEMORIES:-} in
+  '') ;;
+  0) codex_memories=true ;;
+  1) codex_memories=false ;;
+  *) echo "hbox: CODEX_DISABLE_MEMORIES is '$CODEX_DISABLE_MEMORIES', not 0 or 1" >&2; exit 1 ;;
+esac
+if [ -n "${codex_memories:-}" ]; then
+  mkdir -p /etc/codex
+  printf '[features]\nmemories = %s\n' "$codex_memories" > /etc/codex/config.toml
+fi
 
 hbox_path=$home/.local/bin:$PATH
 {
@@ -55,33 +40,27 @@ as_hbox() { (cd "$home" && runuser -u hbox -- env HOME="$home" PATH="$hbox_path"
 [ "$(stat -c %U "$home")" = hbox ] || chown -R hbox:hbox "$home"
 
 as_hbox bash -c 'if [ -x ~/.local/bin/herdr ]; then herdr update; else curl -fsSL https://herdr.dev/install.sh | sh; fi'
-for tool in "${tools[@]}"; do
-  if [[ " ${enabled[*]} " == *" $tool "* ]]; then
-    as_hbox bash -c "if [ -e ~/.local/bin/$tool ]; then ${update[$tool]:-true}; else ${install[$tool]}; fi"
-    as_hbox mkdir -p "$(dirname "$home/${instructions[$tool]}")"
-    as_hbox herdr integration install "${harness[$tool]}" >/dev/null 2>&1
-    [ -f /etc/hbox/AGENTS.md ] && as_hbox ln -sfT /etc/hbox/AGENTS.md "$home/${instructions[$tool]}"
-  else
-    as_hbox bash -c "[ ! -e ~/.local/bin/$tool ] || { ${remove[$tool]}; }"
-  fi
-done
+as_hbox bash -c '[ -e ~/.local/bin/claude ] || curl -fsSL https://claude.ai/install.sh | bash'
+as_hbox mkdir -p "$home/.claude"
+as_hbox herdr integration install claude >/dev/null 2>&1
+[ -f /etc/hbox/AGENTS.md ] && as_hbox ln -sfT /etc/hbox/AGENTS.md "$home/.claude/CLAUDE.md"
+as_hbox npm install -g @openai/codex@latest
+as_hbox mkdir -p "$home/.codex"
+as_hbox herdr integration install codex >/dev/null 2>&1
+[ -f /etc/hbox/AGENTS.md ] && as_hbox ln -sfT /etc/hbox/AGENTS.md "$home/.codex/AGENTS.md"
 
-as_hbox rm -rf "$home/.agents/skills" "$home/.agents/.skill-lock.json" "$home/.claude/skills" "$home/.gemini/config/skills"
-agents=()
-for tool in "${enabled[@]}"; do agents+=("${skill_agent[$tool]}"); done
+as_hbox rm -rf "$home/.agents/skills" "$home/.agents/.skill-lock.json" "$home/.claude/skills"
 read -ra sources <<< "${HBOX_SKILL:-}"
 [ -d /etc/hbox/skills ] && sources+=(/etc/hbox/skills)
-if [ ${#agents[@]} -gt 0 ]; then
-  for entry in "${sources[@]}"; do
-    source=$entry
-    names=('*')
-    if [[ ${entry##*/} == *@?* ]]; then
-      source=${entry%@*}
-      IFS=, read -ra names <<< "${entry##*@}"
-    fi
-    as_hbox npx -y skills add "${source/#\~/$home}" -g -y -s "${names[@]}" -a "${agents[@]}"
-  done
-fi
+for entry in "${sources[@]}"; do
+  source=$entry
+  names=('*')
+  if [[ ${entry##*/} == *@?* ]]; then
+    source=${entry%@*}
+    IFS=, read -ra names <<< "${entry##*@}"
+  fi
+  as_hbox npx -y skills add "${source/#\~/$home}" -g -y -s "${names[@]}" -a claude-code codex
+done
 
 as_hbox setsid herdr server </dev/null >/dev/null 2>&1 &
 stop() { as_hbox timeout 10 herdr server stop >/dev/null 2>&1; exit 0; }
