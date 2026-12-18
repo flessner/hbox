@@ -134,6 +134,7 @@ async function workspaces() {
       terminals: panes.map((pane) => ({
         id: pane.pane_id,
         name: pane.label || pane.agent || names.get(pane.pane_id) || "shell",
+        agent: pane.agent ?? null,
         title: (pane.agent && pane.terminal_title_stripped?.replace(/^[^\p{L}\p{N}]+/u, "")) || null,
         status: STATUS[pane.agent_status] ?? null,
       })),
@@ -626,6 +627,7 @@ function app() {
     search: '<path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/>',
     x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     branch: '<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+    bot: '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>',
     folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
     terminal: '<path d="M12 19h8"/><path d="m4 17 6-6-6-6"/>',
     file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
@@ -757,13 +759,25 @@ function app() {
 
   // Home: the workspaces as cards, under a search.
   function home() {
-    renderBar([], `<div class="input-group filter">${icon("search")}<input placeholder="Search" aria-label="Search workspaces" autocomplete="off" spellcheck="false"><button class="btn btn-ghost btn-icon btn-xs" type="button" aria-label="Clear" hidden>${icon("x", 14)}</button></div>`);
+    renderBar([], `<div class="input-group filter">${icon("search")}<input placeholder="Search" aria-label="Search workspaces and agents" autocomplete="off" spellcheck="false"><button class="btn btn-ghost btn-icon btn-xs" type="button" aria-label="Clear" hidden>${icon("x", 14)}</button></div>`);
     const input = bar.querySelector("input");
     const clear = bar.querySelector(".filter button");
     const card = (workspace) => `<a class="card" href="${href(workspace)}" data-name="${esc([workspace.name, workspace.branch, workspace.path].join(" "))}">
 <span class="tile">${icon("folder")}</span>
 <span class="names"><b>${esc(workspace.name)}</b><span>${workspace.branch ? icon("branch") + esc(workspace.branch) : esc(workspace.path)}</span></span>
 ${dot(lead(workspace)?.status)}</a>`;
+    // An agent's card: what it works on, else its name, and where.
+    const agentCard = ({ space, terminal }) => `<a class="card" href="${href(space, terminal)}" data-name="${esc([terminal.name, terminal.title, space.name].join(" "))}">
+<span class="tile">${icon("bot")}</span>
+<span class="names"><b>${esc(terminal.title || terminal.name)}</b><span>${esc(terminal.title ? `${terminal.name} · ${space.name}` : space.name)}</span></span>
+${dot(terminal.status)}</a>`;
+    // Every workspace's agents, the ones that need you first, then the ones at work.
+    const agents = () =>
+      model
+        .flatMap((space) => space.terminals.filter((terminal) => terminal.agent).map((terminal) => ({ space, terminal })))
+        .sort((a, b) => rank(b.terminal) - rank(a.terminal));
+    const section = (title, items, render) =>
+      items.length ? `<section><h2 class="sec">${title}<span class="n">${items.length}</span></h2><div class="cards">${items.map(render).join("")}</div></section>` : "";
     // The list scrolls in a page that stays, and a card in focus keeps it.
     main.innerHTML = `<div class="wrap"></div>`;
     const wrap = main.firstChild;
@@ -771,9 +785,9 @@ ${dot(lead(workspace)?.status)}</a>`;
       const focused = document.activeElement?.closest?.(".card")?.getAttribute("href");
       if (!model?.length) return (wrap.innerHTML = GONE());
       wrap.innerHTML = `<div class="col">
-<h2 class="sec">Workspaces<span class="n">${model.length}</span></h2>
-<div class="cards">${model.map(card).join("")}</div>
-${empty("search", "No workspaces match", `Nothing is called <span class="query"></span>.`, `<button class="btn btn-outline" type="button">Clear search</button>`)}
+${section("Workspaces", model, card)}
+${section("Agents", agents(), agentCard)}
+${empty("search", "Nothing matches", `Nothing is called <span class="query"></span>.`, `<button class="btn btn-outline" type="button">Clear search</button>`)}
 </div>`;
       wrap.querySelector(".empty button").addEventListener("click", reset);
       apply();
@@ -783,12 +797,13 @@ ${empty("search", "No workspaces match", `Nothing is called <span class="query">
       const cards = [...main.querySelectorAll(".card")];
       const match = matcher(input.value);
       for (const card of cards) card.hidden = !match(card.dataset.name);
+      // A section with nothing left in it goes, and so does its heading.
+      for (const part of main.querySelectorAll(".col > section")) part.hidden = ![...part.querySelectorAll(".card")].some((card) => !card.hidden);
       const any = cards.some((card) => !card.hidden);
       clear.hidden = !input.value;
       const none = main.querySelector(".empty");
       if (!none || !cards.length) return;
       none.hidden = any;
-      main.querySelector(".cards").hidden = !any;
       none.querySelector(".query").textContent = input.value.trim();
     };
     const reset = () => {
@@ -1211,6 +1226,7 @@ main { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width:
 .wrap > .empty { margin: 0 auto; width: 100%; max-width: 1000px; max-height: 480px; }
 .col { width: 100%; max-width: 1000px; margin: 0 auto; }
 .sec { display: flex; align-items: baseline; gap: 8px; margin: 8px 4px 12px; font-size: 14px; font-weight: 500; }
+.col > section:not([hidden]) ~ section .sec { margin-top: 32px; }
 .sec .n { color: var(--muted-foreground); font-weight: 400; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
 .card { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 14px 16px; border-radius: var(--surface); background: var(--card); outline: none;
