@@ -9,12 +9,18 @@ for name in $(compgen -e); do
       [[ ${!name} =~ ^[0-9]+$ ]] || { echo "hbox: $name is '${!name}', not a number of seconds" >&2; exit 1; } ;;
     HBOX_SSH_PORT)
       [[ ${!name} =~ ^[0-9]+$ ]] || { echo "hbox: $name is '${!name}', not a port" >&2; exit 1; } ;;
-    HBOX_DISABLE_MEMORY)
+    HBOX_DISABLE_MEMORY|HBOX_CONSOLE)
       [[ ${!name} =~ ^[01]?$ ]] || { echo "hbox: $name is '${!name}', not 0 or 1" >&2; exit 1; } ;;
-    HBOX_SSH_KEY|HBOX_SKILL|HBOX_RUN) ;;
+    HBOX_SSH_KEY|HBOX_SKILL|HBOX_RUN|HBOX_CONSOLE_PASSWORD) ;;
     *) echo "hbox: $name is not a variable hbox knows" >&2; exit 1 ;;
   esac
 done
+
+[ "${HBOX_CONSOLE:-}" = 1 ] && [ -z "${HBOX_CONSOLE_PASSWORD:-}" ] && { echo "hbox: HBOX_CONSOLE is 1, and HBOX_CONSOLE_PASSWORD is not set" >&2; exit 1; }
+# Only the console gets its password: not the box's environment, and not herdr's terminals.
+unset console_password
+console_password=${HBOX_CONSOLE_PASSWORD:-}
+unset HBOX_CONSOLE_PASSWORD
 
 [[ ${CODEX_DISABLE_ASYNC_QUESTIONS:-} =~ ^[01]?$ ]] || { echo "hbox: CODEX_DISABLE_ASYNC_QUESTIONS is '$CODEX_DISABLE_ASYNC_QUESTIONS', not 0 or 1" >&2; exit 1; }
 enabled=(true false)
@@ -74,6 +80,10 @@ for entry in "${sources[@]}"; do
 done
 
 as_hbox setsid herdr server </dev/null >/dev/null 2>&1 &
+if [ "${HBOX_CONSOLE:-}" = 1 ]; then
+  as_hbox mkdir -p "$home/.local/state/hbox"
+  HBOX_CONSOLE_PASSWORD=$console_password as_hbox bash -c 'exec node /usr/local/lib/hbox/console.mjs > ~/.local/state/hbox/console.log 2>&1' &
+fi
 stop() { as_hbox timeout 10 herdr server stop >/dev/null 2>&1; exit 0; }
 trap stop TERM INT
 

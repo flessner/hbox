@@ -14,5 +14,9 @@ A herdr box as an image, `ghcr.io/flessner/hbox`, with `/home/hbox` on a volume.
 - `HBOX_RUN`: a command run on every boot.
 - `HBOX_IDLE`: seconds without a connection or a working agent before the box
   stops, `0` never.
+- `HBOX_CONSOLE`: `1` serves the console on port 8080: the box's herdr
+  workspaces in a browser, with a terminal into each of them.
+- `HBOX_CONSOLE_PASSWORD`: the console's password, which it needs. It is kept
+  out of the box's environment and herdr's terminals.
 
 `/etc/hbox/AGENTS.md` and `/etc/hbox/skills/` are a box's instructions and skills.

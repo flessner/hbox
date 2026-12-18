@@ -20,5 +20,6 @@ ENV CLAUDE_CODE_DISABLE_ARTIFACT=1 \
     CODEX_DISABLE_ASYNC_QUESTIONS=1
 
 COPY docker-entrypoint.sh /usr/local/bin/
-EXPOSE 22
+COPY console.mjs /usr/local/lib/hbox/
+EXPOSE 22 8080
 ENTRYPOINT ["docker-entrypoint.sh"]
