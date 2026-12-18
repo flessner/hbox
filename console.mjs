@@ -9,7 +9,7 @@
 // has: typing into a terminal is the one thing it changes. Built-in modules
 // only; the browser loads xterm.js and the fonts from their CDNs.
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -45,6 +45,8 @@ const XTERM = {
   style: { src: "https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/css/xterm.css", integrity: "sha384-n2n7twoohnW+d3myBKaUgl7DSiwidw6MkQy9oesGzkPpMjejKRR3XlnD+5yCdtBD" },
   fit: { src: "https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.11.0/lib/addon-fit.js", integrity: "sha384-txoiwu4RR2GD3qySbaj+BbzibkLbSJRcfqGYMu6z1EqHil4A2dyBiBW5dlacG6OR" },
 };
+// Renders a markdown file on its page, as the artifact viewer does.
+const MARKED = { src: "https://cdn.jsdelivr.net/npm/marked@18.4.0/lib/marked.umd.js", integrity: "sha384-q0Ed2cIgG59L08dbSZaVh5GSCi24H034ZHkNOQP6BLSNbmwkJR1wgtdzhmCWOcQy" };
 const FONTS = "https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap";
 
 // herdr ----------------------------------------------------------------------
@@ -108,6 +110,8 @@ async function processName(pane) {
 // Each pane's terminal, as the last snapshot had it, so that opening one
 // needn't ask herdr again.
 const terminalIds = new Map();
+// Each workspace's folder, as the last snapshot had it.
+const folders = new Map();
 
 // herdr's workspaces as the console shows them: each with its terminals,
 // tabs and panes as one list, in herdr's order.
@@ -121,6 +125,7 @@ async function workspaces() {
     const tabs = snapshot.tabs.filter((tab) => tab.workspace_id === workspace.workspace_id).toSorted(byNumber);
     const panes = tabs.flatMap((tab) => snapshot.panes.filter((pane) => pane.tab_id === tab.tab_id));
     const dir = workspace.worktree?.checkout_path ?? panes[0]?.cwd;
+    if (dir) folders.set(workspace.workspace_id, dir);
     return {
       id: workspace.workspace_id,
       name: workspace.label,
@@ -221,6 +226,96 @@ function terminal(send) {
       stop();
     },
   };
+}
+
+// Files ----------------------------------------------------------------------
+
+// A workspace's folder, to read: its files, and one of them. In a git
+// checkout the files are git's, with what changed marked; elsewhere they are
+// the folder's own, without dot folders and node_modules.
+const FILE_LIMIT = 5000;
+const TEXT_LIMIT = 2 << 20;
+const IMAGES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", svg: "image/svg+xml", ico: "image/x-icon" };
+const MARKDOWN = new Set(["md", "markdown"]);
+const extension = (file) => path.extname(file).slice(1).toLowerCase();
+const git = (dir, args) =>
+  new Promise((resolve) => execFile("git", ["-C", dir, ...args], { maxBuffer: 64 << 20 }, (error, stdout) => resolve(error ? null : stdout)));
+
+async function listing(dir) {
+  const tracked = await git(dir, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+  if (tracked === null) return { files: walk(dir).map((file) => [file, null]), changed: null };
+  const [prefix, status] = await Promise.all([git(dir, ["rev-parse", "--show-prefix"]), git(dir, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."])]);
+  // Status names paths from the top of the checkout, and a rename by both its names.
+  const marks = new Map();
+  const entries = (status ?? "").split("\0");
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.length < 4) continue;
+    const code = entry.slice(0, 2);
+    if (code.includes("R") || code.includes("C")) i++;
+    const mark = code === "??" || code.includes("A") ? "A" : code.includes("D") ? "D" : "M";
+    const file = entry.slice(3);
+    if (file.startsWith(prefix.trim())) marks.set(file.slice(prefix.trim().length), mark);
+  }
+  const files = [...new Set(tracked.split("\0").filter(Boolean))].sort().slice(0, FILE_LIMIT);
+  return { files: files.map((file) => [file, marks.get(file) ?? null]), changed: marks.size };
+}
+
+function walk(dir) {
+  const files = [];
+  const into = (sub) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(path.join(dir, sub), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (files.length >= FILE_LIMIT || entry.name.startsWith(".") || entry.name === "node_modules") continue;
+      const file = sub ? sub + "/" + entry.name : entry.name;
+      if (entry.isDirectory()) into(file);
+      else if (entry.isFile()) files.push(file);
+    }
+  };
+  into("");
+  return files.sort();
+}
+
+// A file in a workspace's folder, never one outside it.
+function inside(dir, file) {
+  const full = path.resolve(dir, file);
+  return full.startsWith(dir.replace(/\/$/, "") + path.sep) ? full : null;
+}
+
+// What a file's page shows: its text, a picture, or why it shows neither.
+async function reading(dir, file) {
+  const full = inside(dir, file);
+  const stat = full && (await fs.promises.stat(full).catch(() => null));
+  if (!stat?.isFile()) return { path: file, kind: "missing" };
+  const shown = { path: file, size: stat.size };
+  if (IMAGES[extension(file)]) return { ...shown, kind: "image" };
+  if (stat.size > TEXT_LIMIT) return { ...shown, kind: "large" };
+  const bytes = await fs.promises.readFile(full);
+  if (bytes.subarray(0, 8000).includes(0)) return { ...shown, kind: "binary" };
+  return { ...shown, kind: MARKDOWN.has(extension(file)) ? "markdown" : "text", text: bytes.toString() };
+}
+
+// A file's bytes: a picture shown as it is, anything else as a download. No
+// script in it runs at the console's address.
+async function sendRaw(res, dir, file) {
+  const full = dir && inside(dir, file);
+  const stat = full && (await fs.promises.stat(full).catch(() => null));
+  if (!stat?.isFile()) return send(res, 404, { "Content-Type": "text/plain" }, "Not found");
+  const type = IMAGES[extension(file)];
+  res.writeHead(200, {
+    "Content-Type": type ?? "application/octet-stream",
+    "Content-Length": stat.size,
+    "Content-Disposition": `${type ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(path.basename(file))}`,
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+  });
+  fs.createReadStream(full).on("error", () => res.destroy()).pipe(res);
 }
 
 // WebSocket ------------------------------------------------------------------
@@ -334,7 +429,7 @@ function send(res, status, headers, body = "") {
   res.end(body);
 }
 
-function page(res, { status = 200, title, body, scripts = "", terminal = false }) {
+function page(res, { status = 200, title, body, scripts = "", terminal = false, cdn = terminal }) {
   const nonce = randomBytes(16).toString("base64");
   const xterm = terminal
     ? `<link rel="stylesheet" href="${XTERM.style.src}" integrity="${XTERM.style.integrity}" crossorigin="anonymous">`
@@ -348,7 +443,7 @@ function page(res, { status = 200, title, body, scripts = "", terminal = false }
 <link rel="icon" href="data:,">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-${terminal ? '<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>' : ""}
+${cdn ? '<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>' : ""}
 <script nonce="${nonce}">(${head})(${JSON.stringify(FONTS)})</script>
 ${xterm}<style>
 ${CSS}</style>
@@ -418,18 +513,41 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, { Allow: "GET, HEAD" });
   if (!signedIn(req)) return send(res, 303, { Location: "/login" });
-  const parts = pathname.split("/").filter(Boolean);
-  if (parts.length > 2) return send(res, 404, { "Content-Type": "text/plain" }, "Not found");
+  let parts;
+  try {
+    parts = pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  } catch {
+    return send(res, 404, { "Content-Type": "text/plain" }, "Not found");
+  }
+  const files = parts[1] === "files" || parts[1] === "raw";
+  if (parts.length > 2 && !files) return send(res, 404, { "Content-Type": "text/plain" }, "Not found");
+  const workspaces = await recent();
+  const file = parts.slice(2).join("/");
+  if (parts[1] === "raw") return sendRaw(res, folders.get(parts[0]), file);
+  // A workspace's folder: its files, and the one asked for, else its README.
+  let folder = null;
+  if (parts[1] === "files") {
+    const dir = folders.get(parts[0]);
+    if (dir) {
+      const { files: list, changed } = await listing(dir);
+      const readme = list.find(([name]) => /^readme(\.md)?$/i.test(name))?.[0];
+      const shown = file || readme;
+      folder = { path: tilde(dir), branch: branchOf(dir), changed, files: list, file: shown ? await reading(dir, shown) : null };
+    }
+  }
   // A link from another site opens a terminal only once it is asked to.
   const ask = req.headers["sec-fetch-site"] === "cross-site";
-  const data = `{"box":${JSON.stringify(BOX)},"ask":${ask},"workspaces":${await recent()}}`.replaceAll("<", "\\u003c");
-  const terminal = parts.length > 0;
+  const data = `{"box":${JSON.stringify(BOX)},"ask":${ask},"workspaces":${workspaces},"folder":${JSON.stringify(folder)}}`.replaceAll("<", "\\u003c");
+  const terminal = parts.length > 0 && !files;
+  const markdown = folder?.file?.kind === "markdown";
+  const script = ({ src, integrity }) => `<script src="${src}" integrity="${integrity}" crossorigin="anonymous"></script>`;
   page(res, {
     title: BOX,
     terminal,
+    cdn: terminal || markdown,
     body: SHELL,
     scripts: `<script type="application/json" id="data">${data}</script>
-${terminal ? `<script src="${XTERM.script.src}" integrity="${XTERM.script.integrity}" crossorigin="anonymous"></script><script src="${XTERM.fit.src}" integrity="${XTERM.fit.integrity}" crossorigin="anonymous"></script>` : ""}
+${terminal ? script(XTERM.script) + script(XTERM.fit) : ""}${markdown ? script(MARKED) : ""}
 <script>(${app})()</script>`,
   });
 });
@@ -510,6 +628,9 @@ function app() {
     branch: '<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
     folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
     terminal: '<path d="M12 19h8"/><path d="m4 17 6-6-6-6"/>',
+    file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
+    download: '<path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/>',
+    chevronLeft: '<path d="m15 18-6-6 6-6"/>',
     unplug: '<path d="m19 5 3-3"/><path d="m2 22 3-3"/><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"/><path d="M7.5 13.5 10 11"/><path d="M10.5 16.5 13 14"/><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"/>',
   };
   const icon = (name, size = 16, cls = "") => `<svg class="${cls}" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">${ICON[name]}</svg>`;
@@ -614,9 +735,23 @@ function app() {
     };
   }
 
-  let update;
+  // The bar's pieces on a workspace's pages: its switchers, and the toggle
+  // between its terminal and its folder.
+  const options = (items, current, link, status, extra = () => "") =>
+    items.map((item) => `<a class="option" href="${link(item)}" data-name="${esc(item.name)}"${item === current ? ' aria-current="true"' : ""}><span class="label">${dot(status(item)) || '<span class="dot-space"></span>'}<span class="name">${esc(item.name)}</span>${extra(item)}</span>${icon("check")}</a>`).join("");
+  const switcher = (id, label, name) => `<button class="switcher" type="button" popovertarget="${id}" aria-label="${esc(name)}, switch ${label}"><span>${esc(name)}</span>${icon("chevronDown")}</button>`;
+  const toggle = (space, shows) => {
+    const at = "/" + encodeURIComponent(space.id);
+    const current = (which) => (which === shows ? ' aria-current="page"' : "");
+    return `<div class="toggle-group" role="group" aria-label="Show"><a class="toggle" href="${at}"${current("terminal")} aria-label="Terminal" data-tip="Terminal">${icon("terminal")}</a><a class="toggle" href="${at}/files"${current("files")} aria-label="Files" data-tip="Files">${icon("folder")}</a></div>`;
+  };
+
+  let update = () => {};
   if (workspaceId === undefined) home();
+  else if (paneId === "files") files();
   else workspace();
+  // An open switcher is left as it is, and catches up once it closes.
+  for (const combo of document.querySelectorAll(".combo")) combo.addEventListener("toggle", (event) => event.newState === "closed" && update());
   checkTheme();
   connect();
 
@@ -679,11 +814,90 @@ ${empty("search", "No workspaces match", `Nothing is called <span class="query">
     update();
   }
 
+  // A workspace's folder: its files at the left, the one chosen at the
+  // right, as the artifact viewer's Files. On a phone each is a page.
+  function files() {
+    const { folder } = data;
+    const shown = folder?.file;
+    const at = "/" + encodeURIComponent(workspaceId);
+    const encode = (file) => file.split("/").map(encodeURIComponent).join("/");
+    const fileHref = (file) => `${at}/files/${encode(file)}`;
+    const rawHref = (file) => `${at}/raw/${encode(file)}`;
+    const switchers = () => {
+      if (document.querySelector(".combo:popover-open")) return;
+      const space = model?.find((candidate) => candidate.id === workspaceId);
+      if (!space) return renderBar([]);
+      $("#group .combo-list").innerHTML = options(model, space, (item) => `/${encodeURIComponent(item.id)}/files`, (item) => lead(item)?.status);
+      renderBar([switcher("group", "workspace", space.name)], toggle(space, "files"));
+      document.title = `${shown ? shown.path.split("/").pop() : "Files"} · ${space.name}`;
+    };
+    switchers();
+    update = switchers;
+    if (!folder) return (main.innerHTML = `<div class="wrap">${model === null ? GONE() : empty("folder", "No folder", "This workspace has no folder to show.", `<a class="btn btn-outline" href="/">All workspaces</a>`)}</div>`);
+
+    const name = (file) => {
+      const cut = file.lastIndexOf("/") + 1;
+      return `<span class="dir">${esc(file.slice(0, cut))}</span>${esc(file.slice(cut))}`;
+    };
+    const MARKS = { A: "Added", M: "Changed", D: "Deleted" };
+    const mark = (change) => (change ? `<span class="change" data-c="${change}" title="${MARKS[change]}">${change}</span>` : "");
+    const size = (bytes) => (bytes < 1024 ? `${bytes} B` : bytes < 1 << 20 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / (1 << 20)).toFixed(1)} MB`);
+    const list = folder.files.map(([file, change]) => `<li><a href="${fileHref(file)}"${file === shown?.path ? ' aria-current="page"' : ""}><span class="p">${name(file)}</span>${mark(change)}</a></li>`).join("");
+    const where = folder.branch ? icon("branch") + esc(folder.branch) + (folder.changed ? ` · ${folder.changed} changed` : "") : esc(folder.path);
+    const download = (label) => `<a class="btn btn-outline" href="${rawHref(shown.path)}" download>${icon("download")}${label}</a>`;
+    let body = "";
+    if (!shown) body = empty("file", folder.files.length ? "Pick a file" : "No files", folder.files.length ? "Its text, or its picture, shows here." : "This folder is empty.");
+    else if (shown.kind === "missing") body = empty("file", "This file is gone", "It was moved or deleted since the list was made.");
+    else if (shown.kind === "large") body = empty("file", "Too large to show", `It is ${size(shown.size)}.`, download("Download"));
+    else if (shown.kind === "binary") body = empty("file", "Not text", "This file is shown only as a download.", download("Download"));
+    else if (shown.kind === "image") body = `<div class="picture"><img src="${rawHref(shown.path)}" alt="${esc(shown.path)}"></div>`;
+    else if (shown.kind === "markdown" && window.marked) body = `<div class="prose"></div>`;
+    else {
+      const lines = shown.text.split(/\r\n|\r|\n/);
+      if (lines.length > 1 && lines.at(-1) === "") lines.pop();
+      body = `<pre class="src">${lines.map((line) => `<span class="line">${esc(line)}</span>`).join("")}</pre>`;
+    }
+    const head = shown
+      ? `<div class="file-head"><a class="btn btn-ghost btn-icon btn-sm back" href="${at}/files/" aria-label="All files">${icon("chevronLeft")}</a><span class="path">${name(shown.path)}</span><span class="size">${shown.size === undefined ? "" : size(shown.size)}</span>${shown.kind === "missing" ? "" : `<a class="btn btn-ghost btn-icon btn-sm" href="${rawHref(shown.path)}" download aria-label="Download" data-tip="Download">${icon("download")}</a>`}</div>`
+      : "";
+    // On a phone, the address says which of the two is the page.
+    const shows = location.pathname.split("/").filter(Boolean).length > 2 ? "file" : "paths";
+    main.innerHTML = `<div class="folder" data-shows="${shows}">
+<div class="paths"><h2><span>${esc(folder.path)}</span><span class="n">${folder.files.length}</span></h2><ul>${list}</ul><p class="foot">${where}</p></div>
+<div class="file">${head}<div class="file-body">${body}</div></div>
+</div>`;
+    // A markdown file's pictures and links lead to the files beside it.
+    const prose = main.querySelector(".prose");
+    if (prose) {
+      prose.innerHTML = window.marked.parse(shown.text);
+      const base = new URL("/" + shown.path, "http://folder");
+      const local = (url) => {
+        try {
+          const target = new URL(url, base);
+          return target.host === "folder" && !url.startsWith("#") ? target.pathname.slice(1) : null;
+        } catch {
+          return null;
+        }
+      };
+      for (const image of prose.querySelectorAll("img[src]")) {
+        const file = local(image.getAttribute("src"));
+        if (file) image.src = rawHref(decodeURIComponent(file));
+      }
+      for (const link of prose.querySelectorAll("a[href]")) {
+        const file = local(link.getAttribute("href"));
+        if (file) link.href = fileHref(decodeURIComponent(file));
+        else if (!link.getAttribute("href").startsWith("#")) link.target = "_blank";
+      }
+    }
+    main.querySelector(".paths [aria-current]")?.scrollIntoView({ block: "nearest" });
+  }
+
   // A workspace: one of its terminals on the whole page, the others a
   // switch away in the bar.
   function workspace() {
-    // A workspace's own address opens the terminal that most needs you, and
-    // the page stays on it.
+    // A workspace's own address opens the terminal last open in it in this
+    // tab, else the one that most needs you, and the page stays on it.
+    const remembered = "console-terminal:" + workspaceId;
     let opened = `${workspaceId}:${paneId}`;
     const found = () => {
       const space = model?.find((candidate) => candidate.id === workspaceId);
@@ -692,32 +906,33 @@ ${empty("search", "No workspaces match", `Nothing is called <span class="query">
     };
     if (paneId === undefined) {
       const space = model?.find((candidate) => candidate.id === workspaceId);
-      const first = space && lead(space);
+      let first = space && lead(space);
+      try {
+        first = space?.terminals.find((candidate) => candidate.id === sessionStorage.getItem(remembered)) ?? first;
+      } catch {}
       if (first) {
         opened = first.id;
         history.replaceState(null, "", href(space, first));
       }
     }
     let { space, terminal } = found();
+    try {
+      if (terminal) sessionStorage.setItem(remembered, terminal.id);
+    } catch {}
 
-    // An open switcher is left as it is, and catches up once it closes.
     const switchers = () => {
       if (document.querySelector(".combo:popover-open")) return;
       ({ space, terminal } = found());
       if (!space || !terminal) return renderBar(space ? [`<span class="crumb">${esc(space.name)}</span>`] : []);
-      const options = (items, current, link, status, extra = () => "") =>
-        items.map((item) => `<a class="option" href="${link(item)}" data-name="${esc(item.name)}"${item === current ? ' aria-current="true"' : ""}><span class="label">${dot(status(item)) || '<span class="dot-space"></span>'}<span class="name">${esc(item.name)}</span>${extra(item)}</span>${icon("check")}</a>`).join("");
       $("#group .combo-list").innerHTML = options(model, space, (item) => href(item), (item) => lead(item)?.status);
       $("#terms .combo-list").innerHTML = options(space.terminals, terminal, (item) => href(space, item), (item) => item.status, (item) => (item.title ? `<span class="title">${esc(item.title)}</span>` : ""));
-      const switcher = (id, label, name) => `<button class="switcher" type="button" popovertarget="${id}" aria-label="${esc(name)}, switch ${label}"><span>${esc(name)}</span>${icon("chevronDown")}</button>`;
       const crumb = space.terminals.length > 1 ? switcher("terms", "terminal", terminal.name) : `<span class="crumb">${esc(terminal.name)}</span>`;
       const focused = document.activeElement?.getAttribute("popovertarget");
-      renderBar([switcher("group", "workspace", space.name), crumb]);
+      renderBar([switcher("group", "workspace", space.name), crumb], toggle(space, "terminal"));
       if (focused) bar.querySelector(`[popovertarget="${focused}"]`)?.focus();
       document.title = `${terminal.name} · ${space.name}`;
     };
     switchers();
-    for (const combo of document.querySelectorAll(".combo")) combo.addEventListener("toggle", (event) => event.newState === "closed" && switchers());
 
     // Nothing to open: the page says why, and loads again once herdr answers
     // or the terminal turns up.
@@ -1026,6 +1241,69 @@ main { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width:
 .term .xterm-viewport { background: transparent !important; scrollbar-width: none; }
 .notice { position: absolute; inset: 0; display: flex; padding: 16px; background: var(--card); }
 
+/* The toggle between a workspace's terminal and its folder. */
+.toggle-group { display: inline-flex; flex: none; }
+.toggle { all: unset; box-sizing: border-box; position: relative; display: inline-flex; align-items: center; justify-content: center; height: 36px; min-width: 42px;
+  padding: 0 12px; border: 1px solid var(--input); cursor: pointer; transition: background-color .15s, box-shadow .15s; }
+.toggle + .toggle { border-left-width: 0; }
+.toggle:first-child { border-radius: 22px 0 0 22px; }
+.toggle:last-child { border-radius: 0 22px 22px 0; }
+.toggle:hover, .toggle[aria-current="page"] { background: var(--muted); }
+.toggle:not([aria-current="page"]) svg { color: var(--muted-foreground); }
+.toggle:focus-visible { z-index: 1; border-color: var(--ring); box-shadow: 0 0 0 3px var(--ring-soft); }
+.btn-sm { height: 32px; }
+.btn-sm.btn-icon { width: 32px; }
+
+/* A workspace's folder: the paths at its left, the file chosen from them at its right, on one card. */
+.folder { display: flex; flex: 1; min-height: 0; margin: 0 12px 12px; overflow: hidden; border-radius: var(--surface); background: var(--card); box-shadow: 0 0 0 1px var(--border); }
+.paths { display: flex; flex: none; flex-direction: column; width: 304px; min-height: 0; border-right: 1px solid var(--border); }
+.paths h2 { display: flex; align-items: baseline; gap: 8px; flex: none; padding: 16px 20px 10px; font-size: 14px; font-weight: 500; }
+.paths h2 span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.paths h2 .n { flex: none; color: var(--muted-foreground); font-weight: 400; }
+.paths ul { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 8px; }
+.paths li a { display: flex; align-items: center; gap: 8px; height: 32px; margin-bottom: 2px; padding: 0 12px; border-radius: 14px; white-space: nowrap; outline: none; }
+.paths li a:hover, .paths li a[aria-current] { background: var(--muted); }
+.paths li a:focus-visible { box-shadow: 0 0 0 2px var(--ring-soft), inset 0 0 0 1px var(--ring); }
+.paths .p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dir { color: var(--muted-foreground); }
+.paths .foot { display: flex; flex: none; align-items: center; gap: 6px; padding: 14px 20px; border-top: 1px solid var(--border); color: var(--muted-foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.paths .foot svg { width: 14px; height: 14px; }
+.change { flex: none; width: 16px; font: 500 12px/1 var(--mono); text-align: center; }
+.change[data-c="M"] { color: light-dark(oklch(0.55 0.13 65), var(--blocked)); }
+.change[data-c="A"] { color: light-dark(oklch(0.52 0.14 150), oklch(0.72 0.15 150)); }
+.change[data-c="D"] { color: light-dark(oklch(0.55 0.2 25), oklch(0.7 0.17 25)); }
+.file { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.file-head { display: flex; flex: none; align-items: center; gap: 10px; height: 52px; padding: 0 12px 0 20px; border-bottom: 1px solid var(--border); }
+.file-head .path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.file-head .dir { font-weight: 400; }
+.file-head .size { flex: 1; color: var(--muted-foreground); white-space: nowrap; }
+.file-head .back { display: none; }
+.file-body { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: auto; }
+.file-body > .empty { margin: 16px; }
+.src { flex: none; min-width: max-content; margin: 0; padding: 14px 0 28px; counter-reset: line; font: 13px/1.65 var(--mono); tab-size: 2; }
+.src .line { display: block; padding-right: 24px; white-space: pre; }
+/* The numbers' column is a whole number of tab stops wide, so a line's first tab is as wide as the rest. */
+.src .line::before { counter-increment: line; content: counter(line); position: sticky; left: 0; display: inline-block; width: 6ch; margin-right: 2ch;
+  padding-right: 1ch; background: var(--card); color: var(--muted-foreground); text-align: right; user-select: none; font-variant-numeric: tabular-nums; }
+.prose { max-width: 760px; padding: 28px 36px 48px; line-height: 1.65; overflow-wrap: anywhere; }
+.prose > :first-child { margin-top: 0; }
+.prose h1, .prose h2, .prose h3 { margin: 28px 0 10px; font-weight: 600; letter-spacing: -.02em; line-height: 1.3; }
+.prose h1 { font-size: 24px; } .prose h2 { font-size: 18px; } .prose h3 { font-size: 15px; }
+.prose p, .prose ul, .prose ol, .prose pre, .prose table, .prose blockquote { margin: 0 0 14px; }
+.prose ul, .prose ol { padding-left: 22px; } .prose ul { list-style: disc; } .prose ol { list-style: decimal; }
+.prose a { text-decoration: underline; text-underline-offset: 3px; }
+.prose code { padding: 2px 6px; border-radius: 6px; background: var(--muted); font: 12.5px var(--mono); }
+.prose pre { overflow-x: auto; padding: 14px 16px; border-radius: 12px; background: var(--muted); }
+.prose pre code { padding: 0; background: none; }
+.prose blockquote { padding-left: 14px; border-left: 3px solid var(--border); color: var(--muted-foreground); }
+.prose img { max-width: 100%; border-radius: 10px; }
+.prose table { border-collapse: collapse; } .prose th, .prose td { padding: 6px 12px; border: 1px solid var(--border); text-align: left; }
+.prose hr { border: 0; border-top: 1px solid var(--border); margin: 24px 0; }
+/* A chequered ground, so a mark drawn for a dark ground shows as well as one drawn for a light one. */
+.picture { display: flex; flex: 1; align-items: center; justify-content: center; min-height: 0; padding: 24px; background: light-dark(var(--muted), color-mix(in oklab, var(--muted) 45%, var(--background))); }
+.picture img { flex: none; max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 10px; box-shadow: 0 0 0 1px var(--border);
+  background: repeating-conic-gradient(color-mix(in oklab, var(--foreground) 8%, var(--background)) 0% 25%, var(--background) 0% 50%) 0 0 / 16px 16px; }
+
 /* Signing in: one field on a card. */
 .login { align-items: center; justify-content: center; padding: 24px; }
 .login-card { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 360px; margin-bottom: 10vh; padding: 28px; border-radius: 22px; background: var(--card);
@@ -1050,6 +1328,17 @@ main { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width:
   .bar .filter { order: 2; flex: 1 0 100%; width: auto; }
   .wrap { padding: 8px 12px 72px; }
   .surface { margin: 0 8px 8px; }
+  /* A folder: the paths are the page, and a file is a page of its own, with the way back. */
+  .folder { margin: 0 8px 8px; }
+  .folder[data-shows="paths"] .file, .folder[data-shows="file"] .paths { display: none; }
+  .paths { flex: 1; width: auto; border-right: 0; }
+  .paths li a { height: 40px; }
+  .file-head { gap: 4px; padding: 0 8px; }
+  .file-head .back { display: inline-flex; }
+  .file-head .path { flex: 1; }
+  .file-head .size { display: none; }
+  .src .line::before { width: 4ch; }
+  .prose { padding: 20px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001s !important; transition-duration: .001s !important; }
