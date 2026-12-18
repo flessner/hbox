@@ -105,10 +105,15 @@ async function processName(pane) {
   }
 }
 
+// Each pane's terminal, as the last snapshot had it, so that opening one
+// needn't ask herdr again.
+const terminalIds = new Map();
+
 // herdr's workspaces as the console shows them: each with its terminals,
 // tabs and panes as one list, in herdr's order.
 async function workspaces() {
   const { snapshot } = await herdr("session.snapshot");
+  for (const pane of snapshot.panes) terminalIds.set(pane.pane_id, pane.terminal_id);
   const plain = snapshot.panes.filter((pane) => !pane.label && !pane.agent);
   const names = new Map(await Promise.all(plain.map(async (pane) => [pane.pane_id, await processName(pane.pane_id)])));
   const byNumber = (a, b) => a.number - b.number;
@@ -131,8 +136,12 @@ async function workspaces() {
   });
 }
 
-// The workspaces as JSON, or "null" while herdr doesn't answer.
-const current = () => workspaces().then(JSON.stringify, () => "null");
+// The workspaces as JSON, or "null" while herdr doesn't answer. A page is
+// served the last look when it is under two seconds old, so that going from
+// page to page doesn't wait on herdr.
+let last = { json: "null", at: 0 };
+const current = () => workspaces().then(JSON.stringify, () => "null").then((json) => (last = { json, at: Date.now() }).json);
+const recent = () => (Date.now() - last.at < 2000 ? Promise.resolve(last.json) : current());
 // While a page is open, the workspaces are looked at every second, and sent
 // to every page when they change from what was sent last.
 const sockets = new Set();
@@ -169,10 +178,10 @@ function terminal(send) {
       stop();
       if (gone) return;
       if (typeof message.terminal !== "string" || !resize(message)) return;
-      const pane = await herdr("pane.get", { pane_id: message.terminal }).then((reply) => reply?.pane, () => null);
+      const id = terminalIds.get(message.terminal) ?? (await herdr("pane.get", { pane_id: message.terminal }).then((reply) => reply?.pane?.terminal_id, () => null));
       if (mine !== opening) return;
-      if (!pane?.terminal_id) return send({ type: "closed", reason: "exited" });
-      const own = (child = spawn("herdr", ["terminal", "session", "control", pane.terminal_id, "--takeover", "--cols", String(size.cols), "--rows", String(size.rows)], {
+      if (!id) return send({ type: "closed", reason: "exited" });
+      const own = (child = spawn("herdr", ["terminal", "session", "control", id, "--takeover", "--cols", String(size.cols), "--rows", String(size.rows)], {
         stdio: ["pipe", "pipe", "ignore"],
       }));
       let closed = false;
@@ -337,6 +346,9 @@ function page(res, { status = 200, title, body, scripts = "", terminal = false }
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
 <link rel="icon" href="data:,">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+${terminal ? '<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>' : ""}
 <script nonce="${nonce}">(${head})(${JSON.stringify(FONTS)})</script>
 ${xterm}<style>
 ${CSS}</style>
@@ -410,7 +422,7 @@ const server = http.createServer(async (req, res) => {
   if (parts.length > 2) return send(res, 404, { "Content-Type": "text/plain" }, "Not found");
   // A link from another site opens a terminal only once it is asked to.
   const ask = req.headers["sec-fetch-site"] === "cross-site";
-  const data = `{"box":${JSON.stringify(BOX)},"ask":${ask},"workspaces":${await current()}}`.replaceAll("<", "\\u003c");
+  const data = `{"box":${JSON.stringify(BOX)},"ask":${ask},"workspaces":${await recent()}}`.replaceAll("<", "\\u003c");
   const terminal = parts.length > 0;
   page(res, {
     title: BOX,
@@ -507,8 +519,7 @@ function app() {
   const rank = (terminal) => RANK[terminal.status] ?? 0;
   // The terminal that most needs you, else the first.
   const lead = (workspace) => workspace.terminals.reduce((best, terminal) => (rank(terminal) > rank(best) ? terminal : best), workspace.terminals[0]);
-  const dot = (status) => (LOUD[status] ? `<span class="dot" data-s="${status}"></span>` : "");
-  const badge = (status) => (LOUD[status] ? `<span class="badge" data-s="${status}">${dot(status)}${LOUD[status]}</span>` : "");
+  const dot = (status) => (LOUD[status] ? `<span class="dot" data-s="${status}" role="img" aria-label="${LOUD[status]}" title="${LOUD[status]}"></span>` : "");
   const suffix = (terminal) => terminal.id.slice(terminal.id.indexOf(":") + 1);
   const href = (workspace, terminal = lead(workspace)) => "/" + encodeURIComponent(workspace.id) + (terminal ? "/" + encodeURIComponent(suffix(terminal)) : "");
   const matcher = (text) => {
@@ -617,7 +628,7 @@ function app() {
     const card = (workspace) => `<a class="card" href="${href(workspace)}" data-name="${esc([workspace.name, workspace.branch, workspace.path].join(" "))}">
 <span class="tile">${icon("folder")}</span>
 <span class="names"><b>${esc(workspace.name)}</b><span>${workspace.branch ? icon("branch") + esc(workspace.branch) : esc(workspace.path)}</span></span>
-${badge(lead(workspace)?.status)}</a>`;
+${dot(lead(workspace)?.status)}</a>`;
     // The list scrolls in a page that stays, and a card in focus keeps it.
     main.innerHTML = `<div class="wrap"></div>`;
     const wrap = main.firstChild;
@@ -731,8 +742,10 @@ ${empty("search", "No workspaces match", `Nothing is called <span class="query">
         black: "#484f58", red: "#ff7b72", green: "#3fb950", yellow: "#d29922", blue: "#58a6ff", magenta: "#bc8cff", cyan: "#39c5cf", white: "#b1bac4",
         brightBlack: "#6e7681", brightRed: "#ffa198", brightGreen: "#56d364", brightYellow: "#e3b341", brightBlue: "#79c0ff", brightMagenta: "#d2a8ff", brightCyan: "#56d4dd", brightWhite: "#ffffff" },
     };
+    const FALLBACK = 'ui-monospace, "SF Mono", Menlo, monospace';
+    const GEIST = '"Geist Mono", ' + FALLBACK;
     const term = new Terminal({
-      fontFamily: '"Geist Mono", ui-monospace, "SF Mono", Menlo, monospace',
+      fontFamily: GEIST,
       fontSize: 13,
       lineHeight: 1.2,
       cursorBlink: true,
@@ -786,9 +799,18 @@ ${empty("search", "No workspaces match", `Nothing is called <span class="query">
       if (socket.readyState === WebSocket.OPEN) open();
     };
     // The fonts' stylesheet comes first, so that the font it names can load.
-    const sheet = document.querySelector('link[href^="https://fonts.googleapis.com"]');
+    // The terminal waits for them only briefly: one that starts in the
+    // fallback font changes to Geist Mono once it is in.
+    const sheet = document.querySelector('link[rel=stylesheet][href^="https://fonts.googleapis.com"]');
     const fonts = (sheet.sheet ? Promise.resolve() : new Promise((done) => (sheet.onload = sheet.onerror = done))).then(() => document.fonts.load('13px "Geist Mono"'));
-    Promise.race([fonts, new Promise((done) => setTimeout(done, 1500))]).then(start, start);
+    const geist = () => document.fonts.check('13px "Geist Mono"');
+    Promise.race([fonts, new Promise((done) => setTimeout(done, 300))]).then(() => {
+      if (!geist()) {
+        term.options.fontFamily = FALLBACK;
+        fonts.then(() => geist() && ((term.options.fontFamily = GEIST), fit.fit()));
+      }
+      start();
+    });
     update = switchers;
   }
 
@@ -859,8 +881,6 @@ const CSS = `:root { color-scheme: light dark;
   --outline-fill: light-dark(var(--background), transparent);
   --outline-hover: light-dark(var(--muted), color-mix(in oklab, var(--input) 30%, transparent));
   --hairline: light-dark(color-mix(in oklab, var(--foreground) 5%, transparent), color-mix(in oklab, var(--foreground) 10%, transparent));
-  --shadow-md: 0 4px 6px -1px rgb(0 0 0 / .1), 0 2px 4px -2px rgb(0 0 0 / .1);
-  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / .1), 0 4px 6px -4px rgb(0 0 0 / .1);
   --working: light-dark(oklch(0.55 0.2 260), oklch(0.68 0.16 260)); --blocked: light-dark(oklch(0.7 0.17 65), oklch(0.8 0.15 75));
   --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
@@ -904,7 +924,7 @@ a[href], button { cursor: pointer; }
 
 /* What floats: the theme's menu and the switchers. */
 .menu, .combo { position: fixed; inset: auto; margin: 0; padding: 0; border: 0; max-width: calc(100vw - 16px); border-radius: 22px; background: var(--card);
-  color: var(--foreground); box-shadow: 0 0 0 1px var(--hairline), var(--shadow-lg); }
+  color: var(--foreground); box-shadow: 0 0 0 1px var(--border); }
 .menu:popover-open, .combo:popover-open { animation: pop .1s ease-out; }
 @keyframes pop { from { opacity: 0; scale: .95; } }
 .menu { min-width: 160px; padding: 6px; }
@@ -947,12 +967,12 @@ a[href], button { cursor: pointer; }
 .crumbs { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; color: var(--muted-foreground); white-space: nowrap; }
 .crumbs li { display: flex; align-items: center; min-width: 0; }
 .crumbs li[aria-hidden] { flex: none; }
-.directory { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-radius: 8px; outline: none;
-  color: var(--foreground); font-weight: 500; }
-a.directory { color: var(--muted-foreground); transition: color .15s; }
-a.directory:hover, a.directory:focus-visible { color: var(--foreground); }
-a.directory:focus-visible { box-shadow: 0 0 0 3px var(--ring-soft); }
-.crumb { overflow: hidden; text-overflow: ellipsis; color: var(--foreground); font-weight: 500; }
+/* The box, the workspace and the terminal are the same pill. */
+.directory, .crumb { display: block; min-width: 0; height: 32px; margin: 0 -4px; padding: 0 10px; border: 1px solid transparent; border-radius: var(--round);
+  line-height: 30px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; outline: none; color: var(--foreground); font-weight: 500; }
+a.directory { transition: background-color .15s, border-color .15s, box-shadow .15s; }
+a.directory:hover { background: var(--ghost-hover); }
+a.directory:focus-visible { border-color: var(--ring); box-shadow: 0 0 0 3px var(--ring-soft); }
 .switcher { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: 6px; min-width: 0; height: 32px; margin: 0 -4px; padding: 0 10px;
   border: 1px solid transparent; border-radius: var(--round); color: var(--foreground); font-weight: 500; cursor: pointer;
   transition: background-color .15s, border-color .15s, box-shadow .15s; }
@@ -979,10 +999,10 @@ main { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width:
 .sec .n { color: var(--muted-foreground); font-weight: 400; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
 .card { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 14px 16px; border-radius: var(--surface); background: var(--card); outline: none;
-  box-shadow: 0 0 0 1px var(--hairline), var(--shadow-md); transition: box-shadow .15s; }
-.card:hover { box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 20%, transparent), var(--shadow-md); }
-.card:focus-visible { box-shadow: 0 0 0 1px var(--ring), 0 0 0 4px var(--ring-soft), var(--shadow-md); }
-.card .badge { margin-left: auto; }
+  box-shadow: 0 0 0 1px var(--border); transition: box-shadow .15s; }
+.card:hover { box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 20%, transparent); }
+.card:focus-visible { box-shadow: 0 0 0 1px var(--ring), 0 0 0 4px var(--ring-soft); }
+.card .dot { margin: 0 4px 0 auto; }
 .tile { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 12px; background: var(--muted); }
 .tile svg { width: 18px; height: 18px; }
 .names { display: flex; flex-direction: column; min-width: 0; }
@@ -996,15 +1016,12 @@ main { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width:
 .dot[data-s="working"] { background: var(--working); animation: pulse 1.6s ease-in-out infinite; }
 .dot[data-s="blocked"] { background: var(--blocked); }
 @keyframes pulse { 50% { opacity: .35; } }
-.badge { display: inline-flex; flex: none; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 12px; font-size: 12px; font-weight: 500; white-space: nowrap; }
-.badge[data-s="blocked"] { background: color-mix(in oklab, var(--blocked) 16%, transparent); color: light-dark(oklch(0.5 0.13 60), var(--blocked)); }
-.badge[data-s="working"] { background: color-mix(in oklab, var(--working) 12%, transparent); color: var(--working); }
 
 /* A workspace: its terminal on a card that fills the page. */
 /* Its padding is the surface's: xterm's fit measures the terminal's own box. */
 .surface { position: relative; display: flex; flex: 1; min-height: 0; margin: 0 12px 12px; padding: 12px 4px 12px 16px; overflow: hidden; border-radius: var(--surface); background: var(--card);
-  box-shadow: 0 0 0 1px var(--hairline), var(--shadow-md); }
-.surface:focus-within { box-shadow: 0 0 0 1px var(--ring), 0 0 0 4px var(--ring-soft), var(--shadow-md); }
+  box-shadow: 0 0 0 1px var(--border); }
+.surface:focus-within { box-shadow: 0 0 0 1px var(--ring), 0 0 0 4px var(--ring-soft); }
 .term { flex: 1; min-width: 0; min-height: 0; }
 .term .xterm-viewport { background: transparent !important; scrollbar-width: none; }
 .notice { position: absolute; inset: 0; display: flex; padding: 16px; background: var(--card); }
@@ -1012,7 +1029,7 @@ main { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width:
 /* Signing in: one field on a card. */
 .login { align-items: center; justify-content: center; padding: 24px; }
 .login-card { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 360px; margin-bottom: 10vh; padding: 28px; border-radius: 22px; background: var(--card);
-  box-shadow: 0 0 0 1px var(--hairline), var(--shadow-lg); }
+  box-shadow: 0 0 0 1px var(--border); }
 .login-card h1 { font-size: 18px; font-weight: 500; letter-spacing: -.025em; line-height: 28px; }
 .login-card p { margin-top: -12px; color: var(--muted-foreground); }
 .login-card .input-group input { padding: 0 14px; }
@@ -1020,17 +1037,16 @@ main { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width:
 
 @media (max-width: 767px) {
   .input-group input { font-size: 16px; }
-  /* The bar in two rows: the box, the workspace and the theme, and under them the search or the terminal. */
-  .bar { flex-wrap: wrap; gap: 8px; height: auto; padding: 10px 12px; }
-  .crumbs, .crumbs li, .bar-end { display: contents; }
-  .crumbs svg { display: none; }
-  .directory { flex: 1 1 0; line-height: 36px; }
-  .bar-end > * { order: 1; }
-  .bar::after { content: ""; order: 1; flex-basis: 100%; margin-top: -8px; }
-  .switcher, .crumb { order: 2; flex: 1 1 0; }
-  .switcher { justify-content: space-between; height: 36px; margin: 0; padding: 0 12px; background: var(--input-fill); }
-  .switcher svg { display: block; }
-  .crumb { line-height: 36px; padding: 0 12px; }
+  /* One row: the box, the workspace and the terminal, then the theme. The homepage's search goes under them. */
+  .bar { flex-wrap: wrap; gap: 8px; height: auto; min-height: 56px; padding: 10px 12px; }
+  .crumbs { gap: 8px; }
+  .crumbs li[aria-hidden] { display: none; }
+  .crumbs li { flex: 0 1 auto; }
+  /* The box gives way first, so that the workspace and the terminal stay readable. */
+  .crumbs li:first-child:not(:last-child) { min-width: 64px; }
+  .crumbs li:not(:first-child) { flex-shrink: 0; max-width: 40%; }
+  .directory, .crumb, .switcher { margin: 0; }
+  .bar-end { display: contents; }
   .bar .filter { order: 2; flex: 1 0 100%; width: auto; }
   .wrap { padding: 8px 12px 72px; }
   .surface { margin: 0 8px 8px; }
