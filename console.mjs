@@ -710,8 +710,10 @@ function app() {
       const right = box.left + box.width / 2 > innerWidth / 2;
       menu.style.top = box.bottom + 6 + "px";
       menu.style.setProperty("--room", innerHeight - box.bottom - 14 + "px");
-      menu.style.left = right ? "auto" : Math.max(8, box.left) + "px";
-      menu.style.right = right ? Math.max(8, innerWidth - box.right) + "px" : "auto";
+      // The widest menu is 360px, and stays 8px clear of either edge.
+      const edge = "max(8px, min(" + (right ? innerWidth - box.right : box.left) + "px, 100vw - 368px))";
+      menu.style.left = right ? "auto" : edge;
+      menu.style.right = right ? edge : "auto";
     });
   }
   addEventListener("blur", () => {
