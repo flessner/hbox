@@ -135,6 +135,7 @@ async function workspaces() {
         id: pane.pane_id,
         name: pane.label || pane.agent || names.get(pane.pane_id) || "shell",
         agent: pane.agent ?? null,
+        tab: tabs.find((tab) => tab.tab_id === pane.tab_id).label,
         title: (pane.agent && pane.terminal_title_stripped?.replace(/^[^\p{L}\p{N}]+/u, "")) || null,
         status: STATUS[pane.agent_status] ?? null,
       })),
@@ -627,7 +628,6 @@ function app() {
     search: '<path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/>',
     x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     branch: '<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
-    bot: '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>',
     folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
     terminal: '<path d="M12 19h8"/><path d="m4 17 6-6-6-6"/>',
     file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
@@ -766,16 +766,18 @@ function app() {
 <span class="tile">${icon("folder")}</span>
 <span class="names"><b>${esc(workspace.name)}</b><span>${workspace.branch ? icon("branch") + esc(workspace.branch) : esc(workspace.path)}</span></span>
 ${dot(lead(workspace)?.status)}</a>`;
-    // An agent's card: what it works on, else its name, and where.
-    const agentCard = ({ space, terminal }) => `<a class="card" href="${href(space, terminal)}" data-name="${esc([terminal.name, terminal.title, space.name].join(" "))}">
-<span class="tile">${icon("bot")}</span>
-<span class="names"><b>${esc(terminal.title || terminal.name)}</b><span>${esc(terminal.title ? `${terminal.name} · ${space.name}` : space.name)}</span></span>
+    // An agent's card, as herdr lists it: its workspace, then what it is, with
+    // its tab where the workspace has more than one agent.
+    const agentCard = ({ space, terminal, what }) => `<a class="card" href="${href(space, terminal)}" data-name="${esc(`${space.name} ${what}`)}">
+<span class="tile">${icon("terminal")}</span>
+<span class="names"><b>${esc(space.name)}</b><span>${esc(what)}</span></span>
 ${dot(terminal.status)}</a>`;
-    // Every workspace's agents, the ones that need you first, then the ones at work.
+    // Every agent, workspace by workspace.
     const agents = () =>
-      model
-        .flatMap((space) => space.terminals.filter((terminal) => terminal.agent).map((terminal) => ({ space, terminal })))
-        .sort((a, b) => rank(b.terminal) - rank(a.terminal));
+      model.flatMap((space) => {
+        const own = space.terminals.filter((terminal) => terminal.agent);
+        return own.map((terminal) => ({ space, terminal, what: own.length > 1 ? `${terminal.agent} · ${terminal.tab}` : terminal.agent }));
+      });
     const section = (title, items, render) =>
       items.length ? `<section><h2 class="sec">${title}<span class="n">${items.length}</span></h2><div class="cards">${items.map(render).join("")}</div></section>` : "";
     // The list scrolls in a page that stays, and a card in focus keeps it.
